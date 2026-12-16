@@ -6,8 +6,8 @@
 #
 #   CUDA_TAG=cu134 bash tuned/wheel.sh gb10     (normally run by tuned/build.sh)
 #
-# The release label (E3/E4) is allocated here, once: HEAD's UTC commit date and the lowest unused sequence among
-# origin's tags (GPU_TUNED_LABEL_SEQ=0 skips that lookup for a build that will never be published). setup.py puts it
+# The release label (E3/E4) is allocated here, once: the UTC clock now, one 12-digit <YYYYMMDDhhmm>
+# (GPU_TUNED_LABEL=<YYYYMMDDhhmm> gives it instead). setup.py puts it
 # in the wheel's local version through FLASH_ATTN_LOCAL_VERSION. release-label and build-commit are written last,
 # so their presence means the build finished. package.sh reads the label and never recomputes it: the
 # release-notes commit moves HEAD and its date.
@@ -51,9 +51,8 @@ fa_vllm_assert_build_tree
 
 # setup.py's get_version() reads __version__ from vllm_flash_attn/__init__.py (a static string that
 # only moves when upstream bumps it) and appends "+$FLASH_ATTN_LOCAL_VERSION" when that is set.
-# The local label is <variant>.cu<cuda>.<YYYYMMDD>[.<seq>] from tuned-common (docs/VERSIONING.md):
-# the date is HEAD's UTC committer date, the sequence the lowest unused one among this repo's
-# release tags. It replaces the tuning.<N> commit counter, which a release-branch merge could inflate silently.
+# The local label is <variant>.cu<cuda>.<YYYYMMDDhhmm> from tuned-common (docs/VERSIONING.md):
+# the UTC clock when it is allocated (older releases carry <YYYYMMDD>.<seq>). It replaces the tuning.<N> commit counter, which a release-branch merge could inflate silently.
 LOCAL_VERSION="$(gpu_tuned_build_local_version "${GPU_TUNED_VARIANT}" "${REPO_ROOT}")" || exit 1
 [[ "${LOCAL_VERSION}" == "${GPU_TUNED_VARIANT}.cu${CUDA_VERSION_COMPACT}."* ]] || {
     echo "ERROR: label ${LOCAL_VERSION} disagrees with ${CUDA_TAG} (from ${CUDA_HOME}); nvcc and the toolkit definition must report the same release." >&2
