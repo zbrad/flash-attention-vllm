@@ -115,6 +115,15 @@ if (NVCC_THREADS AND VLLM_GPU_LANG STREQUAL "CUDA")
     list(APPEND VLLM_FA_GPU_FLAGS "--threads=${NVCC_THREADS}")
 endif ()
 
+#
+# Set compression mode for CUDA >=13.x.
+#
+if (VLLM_GPU_LANG STREQUAL "CUDA" AND
+    DEFINED CMAKE_CUDA_COMPILER_VERSION AND
+    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    list(APPEND VLLM_FA_GPU_FLAGS "--compress-mode=size")
+endif ()
+
 
 # Other flags
 list(APPEND VLLM_FA_GPU_FLAGS --expt-relaxed-constexpr --expt-extended-lambda --use_fast_math)
@@ -199,6 +208,8 @@ if (FA2_ENABLED)
         # FLASHATTENTION_DISABLE_UNEVEN_K
         # FLASHATTENTION_DISABLE_LOCAL
         FLASHATTENTION_DISABLE_PYBIND
+        # vLLM does not call flash_attn_with_kvcache (#107), so do not build the append-KV kernels.
+        FLASHATTENTION_DISABLE_APPENDKV
         # Stable-ABI build: USE_CUDA allows access to CUDA shims
         USE_CUDA
         # TORCH_TARGET_VERSION pins torch 2.10+ and bans unstable usage

@@ -1,7 +1,7 @@
 # Copyright (c) 2025, Tri Dao.
 
 import os
-from typing import Tuple
+from typing import Optional, Tuple
 from functools import lru_cache
 
 import torch
@@ -48,6 +48,21 @@ def get_device_capacity(device: torch.device = None) -> Tuple[int, int]:
 def _get_device_arch_and_num_sms(device_index: int) -> tuple[int, int]:
     properties = torch.cuda.get_device_properties(device_index)
     return properties.major * 10 + properties.minor, properties.multi_processor_count
+
+
+@lru_cache
+def _get_device_l2_cache_bytes(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).L2_cache_size
+
+
+def get_l2_cache_bytes(device_index: int, arch: int) -> Optional[int]:
+    """Return the L2 cache size of the matching local GPU, or None when it is unknown, as when
+    cross-compiling without a matching local GPU."""
+    if torch.cuda.is_available():
+        device_arch, _ = _get_device_arch_and_num_sms(device_index)
+        if device_arch == arch:
+            return _get_device_l2_cache_bytes(device_index)
+    return None
 
 
 def get_num_sms_for_selection(device_index: int, arch: int) -> int:
@@ -145,22 +160,35 @@ def validate_output_layout(tensor: torch.Tensor, name: str, align_bytes: int) ->
     )
 
 
-def assume_strides_aligned(t):
-    """Assume all strides except the last are divisible by 128 bits.
+def assume_strides_aligned(t, *, canonicalize_singletons=False, align_bits=128):
+    """Assume all strides except the last are divisible by `align_bits` (default 128 bits).
 
     Python int strides (e.g., stride=0 from GQA expand) are kept as-is
     since they're static and don't need alignment assumptions.
+    Optionally zero unused dynamic singleton strides before assuming alignment.
     """
-    divby = 128 // t.element_type.width
-    strides = tuple(s if isinstance(s, int) else cute.assume(s, divby=divby) for s in t.stride[:-1])
+    divby = align_bits // t.element_type.width
+    strides = tuple(
+        s
+        if isinstance(s, int)
+        else cute.assume(
+            s * cutlass.Int64(t.shape[i] != 1) if canonicalize_singletons else s,
+            divby=divby,
+        )
+        for i, s in enumerate(t.stride[:-1])
+    )
     return (*strides, t.stride[-1])
 
 
-def assume_tensor_aligned(t):
-    """Rebuild a tensor with 128-bit aligned stride assumptions. Passes through None."""
+def assume_tensor_aligned(t, *, canonicalize_singletons=False, align_bits=128):
+    """Rebuild a tensor with `align_bits`-aligned (default 128) stride assumptions. Passes
+    through None."""
     if t is None:
         return None
-    return cute.make_tensor(t.iterator, cute.make_layout(t.shape, stride=assume_strides_aligned(t)))
+    strides = assume_strides_aligned(
+        t, canonicalize_singletons=canonicalize_singletons, align_bits=align_bits
+    )
+    return cute.make_tensor(t.iterator, cute.make_layout(t.shape, stride=strides))
 
 
 def to_cute_tensor(t, assumed_align=16, leading_dim=-1, fully_dynamic=False, enable_tvm_ffi=True):

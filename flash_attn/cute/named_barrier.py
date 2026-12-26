@@ -10,9 +10,7 @@ class NamedBarrierFwd(enum.IntEnum):
     WarpSchedulerWG3 = enum.auto()
     PFull = enum.auto()
     PEmpty = enum.auto()
-    # FP8-KV consumer-side dequant (flash_fwd_sm90.py). DequantK: 256-thread sync so the
-    # full fp16 K is visible to both MMA warpgroups before QK. DequantV0/DequantV1:
-    # per-warpgroup 128-thread sync (each WG dequants only its own V half).
+    # FP8-KV (flash_fwd_sm90.py): DequantK is unused; DequantV0/1 sync each WG's V half.
     DequantK = enum.auto()
     DequantV0 = enum.auto()
     DequantV1 = enum.auto()
@@ -23,6 +21,8 @@ class NamedBarrierFwd(enum.IntEnum):
     PSync = enum.auto()
     # hdim>256: RAW on sP, after the P store + proxy fence, before the PV GEMM.
     PSyncRAW = enum.auto()
+    # hdim 512 with single_qk_wg: final per-row O scale from MMA WG 0 to WG 1.
+    RowStat = enum.auto()
 
 
 class NamedBarrierFwdSm100(enum.IntEnum):
@@ -36,6 +36,31 @@ class NamedBarrierFwdSm100(enum.IntEnum):
     SoftmaxStatsW5 = enum.auto()
     SoftmaxStatsW6 = enum.auto()
     SoftmaxStatsW7 = enum.auto()
+
+
+class NamedBarrierFwdSm100SwapAB(enum.IntEnum):
+    """Barrier IDs of the SM100 SwapAB decode kernel; each *WG2 ID is its *WG1 ID + 1.
+
+    IDs 1-15 plus sync_threads on 0 use the full hardware budget of 16 named barriers.
+    """
+
+    TmemPtr = 1
+    MaxFull = 2
+    MaxEmpty = 3
+    SumFullWG1 = 4
+    SumFullWG2 = 5
+    SumEmptyWG1 = 6
+    SumEmptyWG2 = 7
+    MaxDone = 8
+    ODone = 9
+    SumDone = 10
+    QKIssued = 11
+    PVIssued = 12
+    MaxTurnWG1 = 13
+    MaxTurnWG2 = 14
+    # Separate from MaxDone: reusing one ID lets a fast correction warp arrive twice
+    # before all warps have contributed to the first generation.
+    StatsReady = 15
 
 
 class NamedBarrierBwd(enum.IntEnum):

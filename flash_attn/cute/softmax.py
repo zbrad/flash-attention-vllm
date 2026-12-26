@@ -2,7 +2,7 @@
 
 import math
 import operator
-from typing import Tuple
+from typing import Optional, Tuple
 from dataclasses import dataclass
 
 import cutlass
@@ -14,6 +14,66 @@ import flash_attn.cute.utils as utils
 from quack.cute_dsl_utils import ParamsBase
 from flash_attn.cute.seqlen_info import SeqlenInfoQK
 from flash_attn.cute.utils import AuxData
+
+
+@cute.jit
+def load_learnable_sink(
+    learnable_sink: cute.Tensor,
+    head_idx,
+    packed_row,
+    qhead_per_kvhead: cutlass.Constexpr[int],
+    pack_gqa: cutlass.Constexpr[bool],
+    qhead_per_kvhead_valid: cutlass.Constexpr[Optional[int]] = None,
+) -> Float32:
+    """Load the sink logit for one output row; see `apply_learnable_sink`.
+
+    With pack_gqa the M tile interleaves the Q heads of one KV head, so `head_idx` is the KV
+    head and the Q head is `packed_row % qhead_per_kvhead`; otherwise `head_idx` is already
+    the Q head and `packed_row` is ignored.
+    Padded Q heads get -inf (no sink); see `pack_gqa.qheads_first_tma_view`.
+    """
+    if cutlass.const_expr(not pack_gqa):
+        return Float32(learnable_sink[head_idx])
+    if cutlass.const_expr(qhead_per_kvhead_valid is None):
+        qhead_per_kvhead_valid = qhead_per_kvhead
+    qhead = packed_row % qhead_per_kvhead
+    sink_val = -Float32.inf
+    if qhead < qhead_per_kvhead_valid:
+        sink_val = Float32(learnable_sink[head_idx * qhead_per_kvhead_valid + qhead])
+    return sink_val
+
+
+@cute.jit
+def apply_learnable_sink(
+    row_max: Float32,
+    row_sum: Float32,
+    sink_val: Float32,
+    scale_log2: Float32,
+    max_offset: Float32 = 0.0,
+    empty_row_sum: Float32 = 1.0,
+) -> tuple[Float32, Float32]:
+    """Fold a learnable sink logit into the final (unscaled row_max, row_sum) softmax stats.
+
+    A learnable sink is one extra softmax column per Q head with logit `sink_val` (natural-log
+    units, not multiplied by softmax_scale) and no value vector: it enlarges the normalizer
+    and the LSE but contributes nothing to O. Kernels fold it in at the end of the KV loop.
+    The stats are an *unscaled* row max and a row sum of exp2(score*scale_log2 - max*scale_log2)
+    terms, so the sink enters as exp2(sink*LOG2_E - row_max*scale_log2 + max_offset). A fully
+    masked row (row_max == -inf) has the sink as its only column, so its stats become
+    row_max = sink/scale (i.e. row_max*scale_log2 == sink*LOG2_E) and row_sum = empty_row_sum,
+    giving O = 0 and lse = sink. Backward: dsink[h] = -sum_rows exp(sink[h] - lse[row,h]) * dpsum[row,h].
+
+    `max_offset` is the fp8 exponent offset and `empty_row_sum == 2**max_offset` (0 and 1 for
+    bf16/fp16). `Softmax.finalize` (SM80/SM90) applies the same fold in the scaled domain.
+    """
+    if row_max == -Float32.inf:
+        row_max = sink_val * (utils.LOG2_E / scale_log2)
+        row_sum = empty_row_sum
+    else:
+        row_sum += cute.math.exp2(
+            sink_val * utils.LOG2_E - row_max * scale_log2 + max_offset, fastmath=True
+        )
+    return row_max, row_sum
 
 
 @cute.jit
@@ -97,6 +157,10 @@ class Softmax(ParamsBase):
     row_sum: cute.Tensor
     arch: cutlass.Constexpr[int] = 80
     softmax_scale: Float32 | None = None
+    # Scale P by 2**max_offset before it is cast to a low-precision dtype (8 for FP8, as in FA3 and
+    # SM100; see Note [Low Precision Scaling] in flash_fwd_sm100.py). The normalization cancels it;
+    # finalize() removes it from the LSE.
+    max_offset: cutlass.Constexpr[int] = 0
 
     @staticmethod
     def create(
@@ -104,10 +168,11 @@ class Softmax(ParamsBase):
         num_rows: cutlass.Constexpr[int],
         arch: cutlass.Constexpr[int] = 80,
         softmax_scale: Float32 | None = None,
+        max_offset: cutlass.Constexpr[int] = 0,
     ):
         row_max = cute.make_rmem_tensor(num_rows, Float32)
         row_sum = cute.make_rmem_tensor(num_rows, Float32)
-        return Softmax(scale_log2, num_rows, row_max, row_sum, arch, softmax_scale)
+        return Softmax(scale_log2, num_rows, row_max, row_sum, arch, softmax_scale, max_offset)
 
     def reset(self) -> None:
         self.row_max.fill(-Float32.inf)
@@ -145,6 +210,7 @@ class Softmax(ParamsBase):
         row_sum = self.row_sum
         scale_log2 = self.scale_log2
         arch = self.arch
+        max_offset = Float32(self.max_offset)
 
         # Each iteration processes one row of acc_S
         for r in cutlass.range(cute.size(row_max), unroll_full=True):
@@ -166,6 +232,8 @@ class Softmax(ParamsBase):
 
             if cutlass.const_expr(is_first):
                 row_max_cur_scaled = row_max_cur * scale_log2
+                if cutlass.const_expr(self.max_offset != 0):
+                    row_max_cur_scaled = row_max_cur_scaled - max_offset
                 acc_S_row_exp = cute.math.exp2(
                     acc_S_row * scale_log2 - row_max_cur_scaled, fastmath=True
                 )
@@ -173,6 +241,8 @@ class Softmax(ParamsBase):
                 row_scale[r] = 1.0
             else:
                 row_max_cur_scaled = row_max_cur * scale_log2
+                if cutlass.const_expr(self.max_offset != 0):
+                    row_max_cur_scaled = row_max_cur_scaled - max_offset
                 acc_S_row_exp = cute.math.exp2(
                     acc_S_row * scale_log2 - row_max_cur_scaled, fastmath=True
                 )
@@ -211,7 +281,11 @@ class Softmax(ParamsBase):
                 LOG2_E = math.log2(math.e)
                 if row_max[r] == -Float32.inf:
                     row_max_scaled = sink_val_cur * LOG2_E
-                row_sum[r] += cute.math.exp2(sink_val_cur * LOG2_E - row_max_scaled, fastmath=True)
+                sink_log2 = sink_val_cur * LOG2_E - row_max_scaled
+                if cutlass.const_expr(self.max_offset != 0):
+                    # P carries a 2**max_offset bias; give the sink the same.
+                    sink_log2 = sink_log2 + Float32(self.max_offset)
+                row_sum[r] += cute.math.exp2(sink_log2, fastmath=True)
 
             # if row_sum is zero or nan, set acc_O_mn_row to 1.0
             acc_O_mn_row_is_zero_or_nan = row_sum[r] == 0.0 or row_sum[r] != row_sum[r]
@@ -220,12 +294,25 @@ class Softmax(ParamsBase):
             ) * final_scale
             row_sum_cur = row_sum[r]
             LN2 = math.log(2.0)
+            if cutlass.const_expr(self.max_offset != 0):
+                # Remove the 2**max_offset probability bias from the LSE.
+                row_max_scaled = row_max_scaled - Float32(self.max_offset)
             row_sum[r] = (
                 (row_max_scaled + cute.math.log2(row_sum_cur, fastmath=True)) * LN2
                 if not acc_O_mn_row_is_zero_or_nan
                 else -Float32.inf
             )
         return row_scale
+
+    @cute.jit
+    def rescale_O_if_needed(self, acc_O: cute.Tensor, row_scale: cute.Tensor) -> None:
+        """rescale_O, skipped when every row scale of the warp is exactly 1 (the row max did
+        not change), which is the common case once the row max has settled."""
+        needs_rescale = row_scale[0] != 1.0
+        for r in cutlass.range(1, cute.size(row_scale), unroll_full=True):
+            needs_rescale = needs_rescale | (row_scale[r] != 1.0)
+        if cute.arch.vote_any_sync(needs_rescale):
+            self.rescale_O(acc_O, row_scale)
 
     @cute.jit
     def rescale_O(self, acc_O: cute.Tensor, row_scale: cute.Tensor) -> None:
@@ -244,7 +331,6 @@ class Softmax(ParamsBase):
 @dataclass
 class SoftmaxSm100(Softmax):
     rescale_threshold: cutlass.Constexpr[float] = 0.0
-    max_offset: cutlass.Constexpr[int] = 0
 
     @staticmethod
     def create(
