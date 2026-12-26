@@ -16,7 +16,9 @@ Single-arch vllm_flash_attn wheel for NVIDIA GB10 (DGX Spark, Blackwell, SM 12.1
   CuTe-DSL work (SM90 FP8 and head_dim 512 forward), which this FA2-only build does not compile. Two change this wheel:
   - vllm-project/flash-attention#222 disables FA2's append-KV kernels: the 720 split-KV instantiations with
     `Append_KV=true` are gone (2904 kernels -> 2040; no kernel added). `flash_attn_with_kvcache` with new k/v to
-    append is therefore not available in this build; vLLM writes its KV cache separately and pins this same commit.
+    append is therefore not available in this build. vLLM pins this same commit, and its wrapper
+    (`vllm/vllm_flash_attn/flash_attn_interface.py` at v0.36.0) defines `flash_attn_varlen_func` but no
+    `flash_attn_with_kvcache`; the only caller of that name is the ROCm AITER backend.
   - #216 compresses fatbins (`--compress-mode=size`, CUDA >= 13): `_vllm_fa2_C.abi3.so` is 90 MB (was 394 MB), the
     wheel 38 MB (was 89 MB).
 - Same torch as 202612260711: 2.15.0+gb10.cu134.202612260544.
