@@ -130,7 +130,7 @@ done
 VENV_TORCH="$(python3 -c 'import torch; print(torch.__version__)')"
 ENV_RECORD=(
     "fa2.arch=${GPU_TUNED_FA2_ARCH}"
-    "build.tuned_common=$(cut -c1-12 tuned/common.sh.sha)"
+    "build.tuned_common=$(python3 -I -c 'from json import load; print(load(open("tuned/vendor.json"))["commit"][:12])')"
     "deps.torch.version=${VENV_TORCH}"
 )
 [[ -z "${GPU_TUNED_BUILD_INFO_DEPS:-}" ]] || ENV_RECORD+=("deps.torch.release=${GPU_TUNED_BUILD_INFO_DEPS#torch * }")
